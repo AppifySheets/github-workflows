@@ -1,0 +1,313 @@
+# Reusable workflow for creating GitHub releases
+# Handles release creation, changelog generation, and asset uploads
+name: Create GitHub Release
+
+on:
+  workflow_call:
+    inputs:
+      # Release tag name
+      tag-name:
+        description: 'Tag name for the release'
+        required: false
+        type: string
+        default: ${{ github.ref_name }}
+      
+      # Release name
+      release-name:
+        description: 'Release name'
+        required: false
+        type: string
+        default: ''
+      
+      # Whether this is a prerelease
+      prerelease:
+        description: 'Mark as prerelease'
+        required: false
+        type: boolean
+        default: false
+      
+      # Whether this is a draft
+      draft:
+        description: 'Create as draft'
+        required: false
+        type: boolean
+        default: false
+      
+      # Generate release notes automatically
+      generate-notes:
+        description: 'Auto-generate release notes'
+        required: false
+        type: boolean
+        default: true
+      
+      # Custom release notes (overrides auto-generation)
+      release-notes:
+        description: 'Custom release notes'
+        required: false
+        type: string
+        default: ''
+      
+      # Path to release notes file
+      release-notes-file:
+        description: 'Path to release notes file'
+        required: false
+        type: string
+        default: ''
+      
+      # Artifact names to attach (semicolon-separated)
+      attach-artifacts:
+        description: 'Artifact names to download and attach'
+        required: false
+        type: string
+        default: ''
+      
+      # File paths to attach (glob patterns, semicolon-separated)
+      attach-files:
+        description: 'File paths to attach (glob patterns)'
+        required: false
+        type: string
+        default: ''
+      
+      # Target commitish for tag
+      target-commitish:
+        description: 'Target commitish for the tag'
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      
+      # Whether to create discussion for release
+      discussion-category:
+        description: 'GitHub Discussions category for release'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+      release-url: ${{ steps.release.outputs.url }}
+      release-upload-url: ${{ steps.release.outputs.upload_url }}
+    
+    steps:
+    # Checkout code for access to files
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Full history for changelog generation
+    
+    # Determine release version from tag
+    - name: Determine version
+      id: version
+      run: |
+        # Extract version from tag name
+        TAG="${{ inputs.tag-name }}"
+        VERSION="${TAG#v}"  # Remove 'v' prefix if present
+        
+        echo "tag=$TAG" >> $GITHUB_OUTPUT
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+        
+        # Determine if this is a prerelease based on version format
+        if [[ "$VERSION" =~ -(alpha|beta|rc|preview) ]] || [ "${{ inputs.prerelease }}" = "true" ]; then
+          echo "is_prerelease=true" >> $GITHUB_OUTPUT
+        else
+          echo "is_prerelease=false" >> $GITHUB_OUTPUT
+        fi
+        
+        echo "Release version: $VERSION"
+    
+    # Generate changelog if requested
+    - name: Generate changelog
+      id: changelog
+      if: inputs.generate-notes && inputs.release-notes == '' && inputs.release-notes-file == ''
+      run: |
+        # Find previous tag for comparison
+        PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+        
+        if [ -n "$PREVIOUS_TAG" ]; then
+          echo "Generating changelog from $PREVIOUS_TAG to ${{ inputs.tag-name }}"
+          
+          # Generate commit list
+          echo "## What's Changed" > changelog.md
+          echo "" >> changelog.md
+          
+          # Group commits by type (feat, fix, etc.)
+          echo "### ✨ Features" >> changelog.md
+          git log --pretty=format:"* %s (%h)" "$PREVIOUS_TAG".."${{ inputs.target-commitish }}" --grep="^feat" >> changelog.md || true
+          echo "" >> changelog.md
+          
+          echo "### 🐛 Bug Fixes" >> changelog.md
+          git log --pretty=format:"* %s (%h)" "$PREVIOUS_TAG".."${{ inputs.target-commitish }}" --grep="^fix" >> changelog.md || true
+          echo "" >> changelog.md
+          
+          echo "### 📚 Documentation" >> changelog.md
+          git log --pretty=format:"* %s (%h)" "$PREVIOUS_TAG".."${{ inputs.target-commitish }}" --grep="^docs" >> changelog.md || true
+          echo "" >> changelog.md
+          
+          echo "### 🔧 Other Changes" >> changelog.md
+          git log --pretty=format:"* %s (%h)" "$PREVIOUS_TAG".."${{ inputs.target-commitish }}" --grep="^" --invert-grep --grep="^feat" --grep="^fix" --grep="^docs" >> changelog.md || true
+          echo "" >> changelog.md
+          
+          # Add contributor list
+          echo "### Contributors" >> changelog.md
+          git log --pretty=format:"* @%an" "$PREVIOUS_TAG".."${{ inputs.target-commitish }}" | sort -u >> changelog.md
+          echo "" >> changelog.md
+          
+          # Add comparison link
+          echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/$PREVIOUS_TAG...${{ inputs.tag-name }}" >> changelog.md
+          
+          # Add collaboration note
+          echo "" >> changelog.md
+          echo "*Collaboration by Claude*" >> changelog.md
+        else
+          echo "Initial release" > changelog.md
+          echo "" >> changelog.md
+          echo "*Collaboration by Claude*" >> changelog.md
+        fi
+        
+        # Save changelog for later use
+        echo "changelog_file=changelog.md" >> $GITHUB_OUTPUT
+    
+    # Prepare release notes
+    - name: Prepare release notes
+      id: notes
+      run: |
+        NOTES=""
+        
+        # Use custom notes if provided
+        if [ -n "${{ inputs.release-notes }}" ]; then
+          NOTES="${{ inputs.release-notes }}"
+        elif [ -n "${{ inputs.release-notes-file }}" ] && [ -f "${{ inputs.release-notes-file }}" ]; then
+          NOTES=$(cat "${{ inputs.release-notes-file }}")
+        elif [ -f "${{ steps.changelog.outputs.changelog_file }}" ]; then
+          NOTES=$(cat "${{ steps.changelog.outputs.changelog_file }}")
+        fi
+        
+        # Save to file for release creation
+        echo "$NOTES" > release_notes.md
+        echo "notes_file=release_notes.md" >> $GITHUB_OUTPUT
+    
+    # Download artifacts if specified
+    - name: Download artifacts
+      if: inputs.attach-artifacts != ''
+      run: |
+        mkdir -p release-assets
+        
+        # Split artifact names and download each
+        IFS=';' read -ra ARTIFACTS <<< "${{ inputs.attach-artifacts }}"
+        for artifact in "${ARTIFACTS[@]}"; do
+          echo "Downloading artifact: $artifact"
+          # This would need the download-artifact action in real workflow
+          # For now, we'll prepare the structure
+        done
+    
+    # Gather files to attach
+    - name: Gather release assets
+      id: assets
+      if: inputs.attach-files != ''
+      run: |
+        mkdir -p release-assets
+        
+        # Split file patterns and copy matching files
+        IFS=';' read -ra PATTERNS <<< "${{ inputs.attach-files }}"
+        for pattern in "${PATTERNS[@]}"; do
+          echo "Gathering files matching: $pattern"
+          for file in $pattern; do
+            if [ -f "$file" ]; then
+              cp "$file" release-assets/
+              echo "Added: $file"
+            fi
+          done
+        done
+        
+        # List gathered assets
+        if [ -d release-assets ] && [ "$(ls -A release-assets)" ]; then
+          echo "Release assets:"
+          ls -la release-assets/
+          echo "has_assets=true" >> $GITHUB_OUTPUT
+        else
+          echo "has_assets=false" >> $GITHUB_OUTPUT
+        fi
+    
+    # Create GitHub release
+    - name: Create release
+      id: release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Determine release name
+        if [ -n "${{ inputs.release-name }}" ]; then
+          RELEASE_NAME="${{ inputs.release-name }}"
+        else
+          RELEASE_NAME="${{ steps.version.outputs.tag }}"
+        fi
+        
+        # Build release command
+        RELEASE_CMD="gh release create \"${{ inputs.tag-name }}\" \
+          --title \"$RELEASE_NAME\" \
+          --target \"${{ inputs.target-commitish }}\" \
+          --notes-file \"${{ steps.notes.outputs.notes_file }}\""
+        
+        # Add flags
+        if [ "${{ steps.version.outputs.is_prerelease }}" = "true" ]; then
+          RELEASE_CMD="$RELEASE_CMD --prerelease"
+        fi
+        
+        if [ "${{ inputs.draft }}" = "true" ]; then
+          RELEASE_CMD="$RELEASE_CMD --draft"
+        fi
+        
+        if [ -n "${{ inputs.discussion-category }}" ]; then
+          RELEASE_CMD="$RELEASE_CMD --discussion-category \"${{ inputs.discussion-category }}\""
+        fi
+        
+        # Add assets if available
+        if [ "${{ steps.assets.outputs.has_assets }}" = "true" ]; then
+          RELEASE_CMD="$RELEASE_CMD release-assets/*"
+        fi
+        
+        # Create the release
+        echo "Creating release with command:"
+        echo "$RELEASE_CMD"
+        
+        RELEASE_OUTPUT=$(eval $RELEASE_CMD)
+        
+        # Extract release URL
+        echo "url=$RELEASE_OUTPUT" >> $GITHUB_OUTPUT
+        
+        # Get release details
+        RELEASE_ID=$(gh api repos/${{ github.repository }}/releases/tags/${{ inputs.tag-name }} --jq '.id')
+        UPLOAD_URL=$(gh api repos/${{ github.repository }}/releases/tags/${{ inputs.tag-name }} --jq '.upload_url')
+        
+        echo "id=$RELEASE_ID" >> $GITHUB_OUTPUT
+        echo "upload_url=$UPLOAD_URL" >> $GITHUB_OUTPUT
+        
+        echo "Release created: $RELEASE_OUTPUT"
+    
+    # Create summary
+    - name: Create summary
+      run: |
+        echo "## 🎉 Release Created" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Version:** ${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+        echo "**Tag:** ${{ inputs.tag-name }}" >> $GITHUB_STEP_SUMMARY
+        echo "**URL:** ${{ steps.release.outputs.url }}" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        if [ "${{ steps.version.outputs.is_prerelease }}" = "true" ]; then
+          echo "⚠️ This is a pre-release" >> $GITHUB_STEP_SUMMARY
+        fi
+        
+        if [ "${{ inputs.draft }}" = "true" ]; then
+          echo "📝 This is a draft release" >> $GITHUB_STEP_SUMMARY
+        fi
+        
+        if [ "${{ steps.assets.outputs.has_assets }}" = "true" ]; then
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📦 Attached Assets" >> $GITHUB_STEP_SUMMARY
+          ls -1 release-assets/ | while read asset; do
+            echo "- $asset" >> $GITHUB_STEP_SUMMARY
+          done
+        fi

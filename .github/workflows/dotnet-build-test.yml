@@ -1,0 +1,165 @@
+# Reusable workflow for building and testing .NET projects
+# This workflow can be called from other repositories to standardize CI/CD
+name: .NET Build and Test
+
+on:
+  workflow_call:
+    inputs:
+      # Path to the solution file relative to repository root
+      solution-path:
+        description: 'Path to the .sln file'
+        required: false
+        type: string
+        default: '**/*.sln'
+      
+      # .NET SDK version to use
+      dotnet-version:
+        description: '.NET SDK version'
+        required: false
+        type: string
+        default: '8.0.x'
+      
+      # Pattern to find test projects
+      test-projects:
+        description: 'Pattern to find test projects'
+        required: false
+        type: string
+        default: '**/*Tests.csproj'
+      
+      # Build configuration (Debug/Release)
+      build-configuration:
+        description: 'Build configuration'
+        required: false
+        type: string
+        default: 'Release'
+      
+      # Whether to run tests
+      run-tests:
+        description: 'Run tests'
+        required: false
+        type: boolean
+        default: true
+      
+      # Whether to upload test results
+      upload-test-results:
+        description: 'Upload test results'
+        required: false
+        type: boolean
+        default: true
+      
+      # Whether to upload code coverage
+      upload-coverage:
+        description: 'Upload code coverage'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    # Checkout the repository code
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Full history for better analysis
+    
+    # Setup .NET SDK with specified version
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+    
+    # Cache NuGet packages to speed up builds
+    - name: Cache NuGet packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+    
+    # Restore dependencies
+    - name: Restore dependencies
+      run: |
+        # Find and restore all solution files matching the pattern
+        for solution in $(find . -path "${{ inputs.solution-path }}" -type f); do
+          echo "Restoring $solution"
+          dotnet restore "$solution"
+        done
+    
+    # Build the solution
+    - name: Build
+      run: |
+        # Find and build all solution files matching the pattern
+        for solution in $(find . -path "${{ inputs.solution-path }}" -type f); do
+          echo "Building $solution"
+          dotnet build "$solution" \
+            --configuration ${{ inputs.build-configuration }} \
+            --no-restore \
+            --verbosity normal
+        done
+    
+    # Run tests if enabled
+    - name: Test
+      if: inputs.run-tests
+      run: |
+        # Find all test projects and run tests
+        test_projects=$(find . -path "${{ inputs.test-projects }}" -type f)
+        
+        if [ -z "$test_projects" ]; then
+          echo "No test projects found matching pattern: ${{ inputs.test-projects }}"
+        else
+          for project in $test_projects; do
+            echo "Testing $project"
+            
+            # Determine if we should collect code coverage
+            if [ "${{ inputs.upload-coverage }}" = "true" ]; then
+              dotnet test "$project" \
+                --configuration ${{ inputs.build-configuration }} \
+                --no-build \
+                --verbosity normal \
+                --logger "trx;LogFileName=test-results-$(basename $project .csproj).trx" \
+                --logger "console;verbosity=detailed" \
+                --collect:"XPlat Code Coverage" \
+                --results-directory ./TestResults
+            else
+              dotnet test "$project" \
+                --configuration ${{ inputs.build-configuration }} \
+                --no-build \
+                --verbosity normal \
+                --logger "trx;LogFileName=test-results-$(basename $project .csproj).trx" \
+                --logger "console;verbosity=detailed" \
+                --results-directory ./TestResults
+            fi
+          done
+        fi
+    
+    # Upload test results if enabled
+    - name: Upload test results
+      if: inputs.upload-test-results && inputs.run-tests
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-results
+        path: ./TestResults/**/*.trx
+        retention-days: 7
+    
+    # Upload code coverage if enabled
+    - name: Upload coverage reports
+      if: inputs.upload-coverage && inputs.run-tests
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-reports
+        path: ./TestResults/**/coverage.cobertura.xml
+        retention-days: 7
+    
+    # Publish test results to GitHub (appears in PR checks)
+    - name: Publish test results
+      if: inputs.upload-test-results && inputs.run-tests && always()
+      uses: dorny/test-reporter@v1
+      with:
+        name: .NET Test Results
+        path: './TestResults/**/*.trx'
+        reporter: dotnet-trx
+        fail-on-error: true
